@@ -59,13 +59,17 @@ import numpy as np
 
 try:
     from phone_imu import PhoneIMU, quat_to_matrix
-    from imu_fusion import ImuFusion, solve_calibration, rot_angle
+    from imu_fusion import ImuFusion, solve_calibration, rot_angle, quat_from_R
+    from swingtwist import SwingTwistFusion, q_norm
 except Exception:  # 没有相关模块时不影响纯视觉模式
     PhoneIMU = None
     quat_to_matrix = None
     ImuFusion = None
     solve_calibration = None
     rot_angle = None
+    quat_from_R = None
+    SwingTwistFusion = None
+    q_norm = None
 
 try:  # 避免 Windows 控制台中文乱码
     sys.stdout.reconfigure(encoding="utf-8")
@@ -303,6 +307,84 @@ def estimate_cube_pose(corners, ids, K, dist, pred_rot=None):
     )
 
 
+def estimate_pose_fixed_rotation(corners, ids, K, dist, R):
+    """给定旋转，仅用标记角点线性求平移（用于 swing-twist 融合姿态）。"""
+    obj_list, img_list, used = [], [], []
+    for mcorners, mid in zip(corners, ids):
+        mid = int(mid)
+        face = MARKER_FACE.get(mid)
+        if face is None:
+            continue
+        obj_list.append(marker_corners_in_cube(face, MARKER_INPLANE_DEG.get(mid, 0.0)))
+        img_list.append(np.asarray(mcorners, dtype=np.float64).reshape(4, 2))
+        used.append((mid, face))
+    if not used:
+        return None
+    objp = np.concatenate(obj_list, axis=0).reshape(-1, 1, 3)
+    imgp = np.concatenate(img_list, axis=0).reshape(-1, 1, 2)
+    R = np.asarray(R, dtype=np.float64)
+    tvec = _translation_given_rotation(R, objp, imgp, K)
+    rvec = cv2.Rodrigues(R)[0].reshape(3)
+    per_point = _reproj_errors(rvec, tvec, objp, imgp, K, dist)
+    return dict(
+        rvec=rvec,
+        tvec=tvec,
+        objp=objp,
+        imgp=imgp,
+        used=used,
+        point_errors=per_point.reshape(-1, 4),
+        rmse=float(np.sqrt(np.mean(per_point ** 2))),
+        imu_stabilized=True,
+        fused=True,
+    )
+
+
+def process_frame_swingtwist(img, detector, K, dist, world_m, sw_fusion, imu,
+                             max_rmse=8.0, min_tags=1):
+    """tag-yaw + phone-tilt 融合的实时帧处理。"""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    corners, ids = detect_markers(detector, gray)
+    if len(ids) == 0:
+        return None, None, ids
+
+    raw = estimate_cube_pose(corners, ids, K, dist)
+    q_cube = None
+    heading_ok = False
+    if raw is not None:
+        Rvis = cv2.Rodrigues(np.asarray(raw["rvec"]).reshape(3, 1))[0]
+        q_cube = quat_from_R(Rvis)
+        used_ids = [mid for mid, _ in raw["used"]]
+        heading_ok = (len(raw["used"]) >= 2) or (4 in used_ids)
+
+    q_phone = None
+    d = imu.latest if imu is not None else None
+    if d is not None and abs(time.time() - d.get("wall_t", 0.0)) <= sw_fusion.stale_timeout:
+        q_phone = q_norm(np.array([d["attW"], d["attX"], d["attY"], d["attZ"]],
+                                  dtype=np.float64))
+
+    # 零位锁存只用多面（非平面）PnP，避免单面翻转把零位 tilt 锁错
+    latch_ok = raw is not None and len(raw["used"]) >= 2
+    q_target = sw_fusion.update(q_cube, heading_ok, q_phone, latch_ok=latch_ok)
+    if q_target is None:
+        q_target = sw_fusion.frozen()
+
+    if q_target is not None:
+        Rf = quat_to_matrix(*q_target)
+        result = estimate_pose_fixed_rotation(corners, ids, K, dist, Rf)
+    else:
+        result = raw
+
+    if result is None:
+        return None, None, ids
+    rejected = (len(result["used"]) < min_tags or result["rmse"] > max_rmse)
+    if rejected:
+        overlay = draw_marker_boxes(img.copy(), corners, ids)
+    else:
+        overlay = draw_overlay(img, corners, ids, K, dist, result,
+                               world_height_m=world_m)
+    return result, overlay, ids
+
+
 def pose_summary(result, K):
     """把解出的位姿整理成便于打印/存盘的形式。"""
     rvec, tvec = result["rvec"], result["tvec"]
@@ -317,6 +399,7 @@ def pose_summary(result, K):
         single_marker_ambiguous=len(result["used"]) == 1
         and not bool(result.get("imu_stabilized", False)),
         imu_stabilized=bool(result.get("imu_stabilized", False)),
+        fused=bool(result.get("fused", False)),
         tvec_mm=[round(float(v) * 1000.0, 2) for v in tvec],
         distance_mm=round(float(np.linalg.norm(tvec)) * 1000.0, 2),
         R=[[round(float(v), 5) for v in row] for row in R],
@@ -633,6 +716,24 @@ def main():
                     help="加载标定文件，启用单标记 IMU 姿态稳定（默认读 config.json）")
     ap.add_argument("--calib-seconds", type=float, default=90.0,
                     help="IMU 标定采集时长上限（秒）")
+    ap.add_argument("--fusion", choices=["off", "calib", "swingtwist"],
+                    default=cfg.get("fusion", "calib"),
+                    help="融合模式：off/calib/swingtwist（默认读 config.json）")
+    ap.add_argument("--mount-preset", type=int, default=cfg.get("phone_mount_preset", 0),
+                    help="手机安装预设 0-7，运行中按 m 切换")
+    ap.add_argument("--phone-stale", type=float,
+                    default=cfg.get("phone_stale_timeout_s", 0.5),
+                    help="手机姿态过期阈值（秒）")
+    ap.add_argument("--invert-tag-z", action="store_true",
+                    default=cfg.get("tag_rotation_invert_z", False),
+                    help="反转 tag 绕 z 的 yaw 符号")
+    ap.add_argument("--phone-gain", type=float, default=cfg.get("phone_gain", 1.0))
+    ap.add_argument("--phone-deadzone", type=float,
+                    default=cfg.get("phone_deadzone_deg", 0.0))
+    ap.add_argument("--phone-max-tilt", type=float,
+                    default=cfg.get("phone_max_tilt_deg", 180.0))
+    ap.add_argument("--phone-smoothing", type=float,
+                    default=cfg.get("phone_smoothing", 0.0))
     ap.add_argument("--log", default=cfg.get("log"),
                     help="实时模式把位姿+IMU 逐帧写入 CSV（默认读 config.json）")
     args = ap.parse_args()
@@ -707,9 +808,29 @@ def main():
             cv2.destroyAllWindows()
             return
 
-        # 运行时融合：加载标定
+        # swing-twist 融合：tag 负责 yaw、手机负责 tilt
+        sw_fusion = None
+        if args.fusion == "swingtwist":
+            if SwingTwistFusion is None or quat_from_R is None:
+                print("[提示] 未找到 swingtwist.py，退回纯视觉模式")
+            elif imu is None:
+                print("[提示] swingtwist 需要 --imu-url，退回纯视觉模式")
+            else:
+                q_ct = quat_from_R(face_rotation("top", 0.0))
+                sw_fusion = SwingTwistFusion(
+                    q_ct, preset=args.mount_preset,
+                    stale_timeout=args.phone_stale,
+                    invert_z=args.invert_tag_z,
+                    gain=args.phone_gain,
+                    deadzone_deg=args.phone_deadzone,
+                    max_tilt_deg=args.phone_max_tilt,
+                    smoothing=args.phone_smoothing)
+                print(f"融合模式: swingtwist  手机安装预设 {sw_fusion.preset_name()}"
+                      "（运行中按 m 切换）")
+
+        # calib 模式：加载 A/B 标定
         fusion = None
-        if args.imu_calib:
+        if args.fusion == "calib" and args.imu_calib:
             if ImuFusion is None:
                 print("[提示] 未找到 imu_fusion.py，忽略 --imu-calib")
             else:
@@ -745,20 +866,28 @@ def main():
                           "（保持亮屏/App 在前台）。")
                 cv2.imshow("cube pose", display_transform(
                     frame, args.display_rotate, args.display_scale))
-                if cv2.waitKey(1) & 0xFF == ord("q"):
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
                     break
+                if key == ord("m") and sw_fusion is not None:
+                    print(f"\n手机安装预设 -> {sw_fusion.cycle_preset()}")
                 continue
             black_run = 0
 
             world_m = (args.world_height_mm / 1000.0
                        if args.world_height_mm and args.world_height_mm > 0 else None)
-            pred_rot = None
-            if fusion is not None and imu is not None:
-                pred_rot = fusion.predict(imu.latest)
-            result, overlay, ids = process_frame(
-                frame, detector, K, dist,
-                max_rmse=args.max_rmse, min_tags=args.min_tags,
-                pred_rot=pred_rot, world_height_m=world_m)
+            if sw_fusion is not None:
+                result, overlay, ids = process_frame_swingtwist(
+                    frame, detector, K, dist, world_m, sw_fusion, imu,
+                    max_rmse=args.max_rmse, min_tags=args.min_tags)
+            else:
+                pred_rot = None
+                if fusion is not None and imu is not None:
+                    pred_rot = fusion.predict(imu.latest)
+                result, overlay, ids = process_frame(
+                    frame, detector, K, dist,
+                    max_rmse=args.max_rmse, min_tags=args.min_tags,
+                    pred_rot=pred_rot, world_height_m=world_m)
             sx = None
             valid = False
             if result is not None:
@@ -771,6 +900,8 @@ def main():
                         warn = "  [单标记：有平面翻转歧义]"
                     elif sx["imu_stabilized"]:
                         warn = "  [IMU 稳定旋转]"
+                    if sx.get("fused"):
+                        warn += "  [swing-twist融合]"
                     print(f"t(mm)={sx['tvec_mm']}  dist={sx['distance_mm']}mm  "
                           f"rmse={sx['reprojection_rmse_px']}px  "
                           f"markers={list(sx['markers'])}{warn}", end="\r")
@@ -813,8 +944,11 @@ def main():
 
             cv2.imshow("cube pose", display_transform(
                 frame, args.display_rotate, args.display_scale))
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
                 break
+            if key == ord("m") and sw_fusion is not None:
+                print(f"\n手机安装预设 -> {sw_fusion.cycle_preset()}")
 
         if imu is not None:
             imu.stop()

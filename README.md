@@ -163,6 +163,56 @@ python cube_pose.py --camera 1 --backend dshow --rotate 90 \
   如需更快运动下也平滑，可提高 phyphox 输出频率或增加原始陀螺仪积分
 - 标注样例：`out/imu_stab_overlay.jpg`
 
+### 融合模式：swingtwist（tag 定 yaw、手机定 tilt）
+
+`config.json` 的 `"fusion"` 可切换三种模式：
+
+| 值 | 说明 |
+|---|---|
+| `swingtwist`（当前默认） | 不需要 A/B 标定，用 swing-twist 分解融合 |
+| `calib` | 使用前面的 A/B 标定 + 单标记固定旋转 |
+| `off` | 纯视觉 |
+
+swingtwist 的流程：
+
+1. **零位锁存**：首次同时拿到「多面 PnP（≥2 标记）」和手机姿态时，记录
+   `q_hand0`、`q_tag0`、`q_phone0`
+2. **tag 分支**：`q_rel = q_tag0⁻¹·q_tag`，绕 tag z 轴做 swing-twist，只保留
+   twist（heading/yaw），丢弃单面 tag 噪声大的 tilt
+3. **手机分支**：`q_phone0⁻¹·q_phone` 绕屏幕法向做 swing-twist，只保留
+   swing（pitch/roll），丢弃绕屏幕法向的 twist（避开磁力计 yaw 漂移）
+4. **组合**：`q_target = q_hand0 · q_tag_twist · q_phone_swing`
+5. **容错**：手机数据过期（`phone_stale_timeout_s`，默认 0.5s）时冻结上一帧姿态；
+   只有单个侧面可见时 heading 不可靠，保持上一帧 heading
+
+相关配置：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `phone_mount_preset` | 0 | 手机安装预设 0–7（运行中按 `m` 循环切换） |
+| `phone_stale_timeout_s` | 0.5 | 手机姿态过期阈值 |
+| `tag_rotation_invert_z` | false | yaw 方向反了就设为 true |
+| `phone_gain` | 1.0 | tilt 增益 |
+| `phone_deadzone_deg` | 0 | tilt 死区 |
+| `phone_max_tilt_deg` | 180 | tilt 限幅 |
+| `phone_smoothing` | 0 | 简单 slerp 平滑（0–0.99） |
+
+**预设要求**：手机屏幕法向需要对齐方块的竖直轴（例如方块粘在手机背面、
+手机平放）。预设不对时 tilt 方向会明显错误，按 `m` 逐个试，选 wireframe
+跟随倾斜最正确的一组；yaw 反向则打开 `tag_rotation_invert_z`。
+
+合成验证（无噪声）：重建误差 0°；存在 tag 翻转扰动时约 1–5°；错误预设
+误差 29–57°，可据此判断预设是否正确。
+
+**实测（2026-12-04）**
+
+- 预设评估（600 帧同步数据，含大量倾斜）：**#0 screen_up_rot0°** 最优，
+  多面帧上与视觉参考偏差 p50=1.82°、p90=5.57°；其余预设 p50 均 >10°
+- 实时端到端：零位锁存成功；862 个多面帧、295 个单面融合帧（无单面原始帧）
+- 多面帧 融合 vs 视觉：p50=0.76°、p90=5.45°
+- 单面融合帧帧间姿态变化：p50=0.11°、p90=2.80°（快速抖动时 max≈23°）
+- 单面样例：`out/swingtwist_live.jpg`（rmse 0.49px）
+
 输出：方块中心在相机系下的平移 `t`（mm）、到相机距离、旋转矩阵、欧拉角、
 重投影 RMSE，以及带检测框/立方体线框/坐标轴的标注图（默认写入 `out/`）。
 
@@ -205,7 +255,11 @@ python cube_pose.py --camera 1 --backend dshow --rotate 90 \
   平移误差 ~1mm。
 - **2026-12-04**：现场完成 IMU 标定（静止样本 60 对，残差 p50≈1.1°）；
   端到端验证单标记帧 506 帧 IMU 稳定，帧间姿态变化 p50=0.00°、p90=0.47°。
+- **2026-12-04**：实现 tag-yaw + 手机-tilt 的 swing-twist 融合（`swingtwist.py`），
+  数据驱动确认安装预设 #0；实测单面融合帧帧间变化 p50=0.11°、p90=2.80°，
+  多面帧融合与视觉 p50=0.76°。
 - **待办**：需要更快转动下也平滑的话，提高 phyphox 频率/加原始陀螺仪；
+  可给 tag yaw 增加低通/One-Euro 平滑进一步降低单面帧抖动；
   用棋盘格标定相机内参/畸变；按需补充底面标记或更新贴纸参数。
 
 ## 备注
