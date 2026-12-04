@@ -1,0 +1,11 @@
+{
+  "camera": 1,
+  "backend": "dshow",
+  "rotate": 90,
+  "display_rotate": 90,
+  "display_scale": 0.6667,
+  "world_height_mm": 1000,
+  "imu_url": "http://192.168.1.109:8080",
+  "imu_calib": "out/imu_calib.json",
+  "log": "out/live_log.csv"
+}
